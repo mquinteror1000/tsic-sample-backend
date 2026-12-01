@@ -1,4 +1,5 @@
 import os
+import time
 from flask import Flask, Response, jsonify, request
 import psycopg
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -58,10 +59,7 @@ def _before_request():
         return
     endpoint_label = request.url_rule.rule if request.url_rule else "unmatched"
     request._prom_endpoint = endpoint_label
-    request._prom_timer = HTTP_REQUEST_DURATION_SECONDS.labels(
-        method=request.method,
-        endpoint=endpoint_label,
-    ).time()
+    request._prom_start = time.perf_counter()
 
 
 @app.after_request
@@ -69,9 +67,12 @@ def _after_request(response):
     if request.path in ("/metrics", "/health"):
         return response
     endpoint_label = getattr(request, "_prom_endpoint", "unmatched")
-    timer = getattr(request, "_prom_timer", None)
-    if timer is not None:
-        timer.observe_duration()
+    start_time = getattr(request, "_prom_start", None)
+    if start_time is not None:
+        HTTP_REQUEST_DURATION_SECONDS.labels(
+            method=request.method,
+            endpoint=endpoint_label,
+        ).observe(max(0.0, time.perf_counter() - start_time))
     HTTP_REQUESTS_TOTAL.labels(
         method=request.method,
         endpoint=endpoint_label,
