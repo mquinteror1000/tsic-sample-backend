@@ -2,25 +2,30 @@ import os
 import time
 from flask import Flask, Response, jsonify, request
 import psycopg
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 app = Flask(__name__)
 
 HTTP_REQUESTS_TOTAL = Counter(
-    "tsic_sample_http_requests_total",
+    "cafetsic_http_requests_total",
     "Total de peticiones HTTP procesadas por el backend",
     ["method", "endpoint", "status"],
 )
 
 HTTP_REQUEST_DURATION_SECONDS = Histogram(
-    "tsic_sample_http_request_duration_seconds",
+    "cafetsic_http_request_duration_seconds",
     "Duracion de las peticiones HTTP en segundos",
     ["method", "endpoint"],
 )
 
-NOTAS_CREATED_TOTAL = Counter(
-    "tsic_sample_notas_created_total",
-    "Total de notas creadas en PostgreSQL",
+ORDENES_CREADAS_TOTAL = Counter(
+    "cafetsic_ordenes_creadas_total",
+    "Total de ordenes de cafeteria creadas",
+)
+
+ORDENES_PENDIENTES = Gauge(
+    "cafetsic_ordenes_pendientes",
+    "Cantidad actual de ordenes en estado pendiente",
 )
 
 
@@ -38,13 +43,27 @@ def init_db():
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS notas (
+                CREATE TABLE IF NOT EXISTS ordenes (
                     id SERIAL PRIMARY KEY,
-                    texto TEXT NOT NULL,
+                    cliente TEXT NOT NULL,
+                    producto TEXT NOT NULL,
+                    estado TEXT NOT NULL DEFAULT 'pendiente',
                     creado_en TIMESTAMP DEFAULT NOW()
                 );
             """)
         conn.commit()
+    _refresh_pendientes_gauge()
+
+
+def _refresh_pendientes_gauge():
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM ordenes WHERE estado = 'pendiente';")
+                count = cur.fetchone()[0]
+        ORDENES_PENDIENTES.set(count)
+    except Exception:
+        pass
 
 
 try:
@@ -89,8 +108,8 @@ def health():
 @app.get("/api/ping")
 def ping():
     return jsonify({
-        "message": "Hola desde Flask + PostgreSQL en Kubernetes",
-        "env": os.getenv("APP_ENV", "training")
+        "message": "Cafeteria TSIC operativa en Kubernetes",
+        "env": os.getenv("APP_ENV", "training"),
     }), 200
 
 
@@ -99,10 +118,18 @@ def list_items():
     init_db()
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, texto, creado_en FROM notas ORDER BY id DESC;")
+            cur.execute(
+                "SELECT id, cliente, producto, estado, creado_en FROM ordenes ORDER BY id DESC;"
+            )
             rows = cur.fetchall()
     items = [
-        {"id": r[0], "texto": r[1], "creado_en": r[2].isoformat() if r[2] else None}
+        {
+            "id": r[0],
+            "cliente": r[1],
+            "producto": r[2],
+            "estado": r[3],
+            "creado_en": r[4].isoformat() if r[4] else None,
+        }
         for r in rows
     ]
     return jsonify(items), 200
@@ -111,24 +138,60 @@ def list_items():
 @app.post("/api/items")
 def create_item():
     data = request.get_json(silent=True) or {}
-    texto = (data.get("texto") or "").strip()
-    if not texto:
-        return jsonify({"error": "El campo 'texto' es obligatorio"}), 400
+    cliente = (data.get("cliente") or "Mostrador").strip()
+    producto = (data.get("producto") or data.get("texto") or "").strip()
+    if not producto:
+        return jsonify({"error": "El campo 'producto' es obligatorio"}), 400
     init_db()
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO notas (texto) VALUES (%s) RETURNING id, texto, creado_en;",
-                (texto,),
+                """
+                INSERT INTO ordenes (cliente, producto, estado)
+                VALUES (%s, %s, 'pendiente')
+                RETURNING id, cliente, producto, estado, creado_en;
+                """,
+                (cliente, producto),
             )
             row = cur.fetchone()
         conn.commit()
-    NOTAS_CREATED_TOTAL.inc()
+    ORDENES_CREADAS_TOTAL.inc()
+    _refresh_pendientes_gauge()
     return jsonify({
         "id": row[0],
-        "texto": row[1],
-        "creado_en": row[2].isoformat() if row[2] else None
+        "cliente": row[1],
+        "producto": row[2],
+        "estado": row[3],
+        "creado_en": row[4].isoformat() if row[4] else None,
     }), 201
+
+
+@app.patch("/api/items/<int:item_id>/entregar")
+def marcar_entregado(item_id: int):
+    init_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ordenes
+                SET estado = 'entregado'
+                WHERE id = %s
+                RETURNING id, cliente, producto, estado, creado_en;
+                """,
+                (item_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    if not row:
+        return jsonify({"error": "Orden no encontrada"}), 404
+    _refresh_pendientes_gauge()
+    return jsonify({
+        "id": row[0],
+        "cliente": row[1],
+        "producto": row[2],
+        "estado": row[3],
+        "creado_en": row[4].isoformat() if row[4] else None,
+    }), 200
 
 
 @app.get("/metrics")
